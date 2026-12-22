@@ -22,6 +22,7 @@ import (
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/signal"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/snapshot"
 	"github.com/SoroSentinel/Sorosentinel-intel/internal/verdict"
+	"github.com/SoroSentinel/Sorosentinel-intel/migrations"
 )
 
 // Integration tests need a disposable Postgres 16 server, e.g.
@@ -144,6 +145,57 @@ func TestMigrateRefusesEditedOrUnknownMigration(t *testing.T) {
 	pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&applied) //nolint:errcheck
 	if applied != 1 {
 		t.Fatalf("failed migration must roll back; %d recorded", applied)
+	}
+}
+
+func TestMigrationChecksumTamperDetection(t *testing.T) {
+	pool := freshDB(t)
+	ctx := context.Background()
+
+	applied, err := Migrate(ctx, pool)
+	if err != nil || len(applied) == 0 {
+		t.Fatalf("initial migrate: ran=%v err=%v", applied, err)
+	}
+	// Re-running unmodified migrations is a clean idempotent no-op.
+	ran, err := Migrate(ctx, pool)
+	if err != nil || len(ran) != 0 {
+		t.Fatalf("idempotent re-run: ran=%v err=%v", ran, err)
+	}
+
+	// Copy the embedded migrations, edit one already-applied file, and verify
+	// the checksum check refuses it loudly before any SQL runs.
+	entries, err := migrations.FS.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := fstest.MapFS{}
+	for _, e := range entries {
+		body, err := migrations.FS.ReadFile(e.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[e.Name()] = &fstest.MapFile{Data: append([]byte(nil), body...)}
+	}
+	if ran, err := migrate(ctx, pool, files); err != nil || len(ran) != 0 {
+		t.Fatalf("unmodified copy: ran=%v err=%v", ran, err)
+	}
+	target := applied[0]
+	files[target].Data = append(files[target].Data, []byte("\n-- tampered after apply\n")...)
+	if _, err := migrate(ctx, pool, files); err == nil {
+		t.Fatalf("edited applied migration %s accepted", target)
+	} else if !strings.Contains(err.Error(), target) || !strings.Contains(err.Error(), "forward-only") {
+		t.Fatalf("edited migration error = %v, want mention of %s and forward-only", err, target)
+	}
+
+	// Tampering with the recorded checksum in schema_migrations must also fail.
+	if _, err := pool.Exec(ctx, `UPDATE schema_migrations SET sha256 = $1 WHERE version = $2`,
+		strings.Repeat("0", 64), target); err != nil {
+		t.Fatalf("tamper recorded checksum: %v", err)
+	}
+	if _, err := Migrate(ctx, pool); err == nil {
+		t.Fatalf("migrate accepted tampered checksum for %s", target)
+	} else if !strings.Contains(err.Error(), target) || !strings.Contains(err.Error(), "forward-only") {
+		t.Fatalf("tampered checksum error = %v, want mention of %s and forward-only", err, target)
 	}
 }
 

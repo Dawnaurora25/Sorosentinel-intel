@@ -2,6 +2,7 @@ package wording
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -171,5 +172,149 @@ func TestNewValueRejectsControlCharacters(t *testing.T) {
 		if _, err := NewValue(SlotDomain, s); err == nil {
 			t.Errorf("accepted %q", s)
 		}
+	}
+}
+
+func TestRendererUnknownTemplateID(t *testing.T) {
+	reg, err := LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ErrTemplateNotFound != ErrUnknownTemplate {
+		t.Fatalf("ErrTemplateNotFound = %q, want alias of %q", ErrTemplateNotFound, ErrUnknownTemplate)
+	}
+	rnd, err := NewRenderer(reg, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Request{
+		Level:  signal.Caution,
+		AsOf:   time.Date(2026, 10, 26, 14, 2, 0, 0, time.UTC),
+		Method: "D-TEST", RulesetVersion: "2026.10.1",
+	}
+	for _, id := range []string{"does.not.exist.v1", ""} {
+		t.Run(id, func(t *testing.T) {
+			req := base
+			req.TemplateID = id
+			stmt, err := rnd.Render(req)
+			var we *Error
+			if !errors.As(err, &we) || we.Code != ErrTemplateNotFound {
+				t.Fatalf("Render(%q): want typed ErrTemplateNotFound, got %v", id, err)
+			}
+			if stmt.Text != "" || stmt.Attribution != "" {
+				t.Fatalf("Render(%q) returned prose on failure: %+v", id, stmt)
+			}
+		})
+	}
+}
+
+func TestRendererNoHTMLOrLinkInjection(t *testing.T) {
+	allSlotTypes := []SlotType{
+		SlotTimestamp, SlotAccount, SlotAssetKey, SlotContract, SlotWasmHash,
+		SlotDomain, SlotLedger, SlotSignerKey, SlotWeight,
+	}
+	payloads := []string{
+		"<script>alert(1)</script>",
+		"[click](https://evil.test)",
+		`<a href="https://evil.test">click</a>`,
+		"<img src=x onerror=alert(1)>",
+		"example.com/<script>alert(1)</script>",
+		"USDC:[click](https://evil.test)",
+	}
+	for _, typ := range allSlotTypes {
+		for _, payload := range payloads {
+			v, err := NewValue(typ, payload)
+			var we *Error
+			if !errors.As(err, &we) || we.Code != ErrInvalidSlotValue {
+				t.Errorf("NewValue(%q, %q): want ErrInvalidSlotValue, got value=%+v err=%v", typ, payload, v, err)
+			}
+		}
+	}
+
+	rawHTML := regexp.MustCompile(`<[a-zA-Z/][^>]*>`)
+	markdownLink := regexp.MustCompile(`\[[^\]]+\]\([^)]+\)`)
+
+	embedded, err := LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := embedded.Lint(); len(p) > 0 {
+		t.Fatalf("embedded registry lint problems: %v", p)
+	}
+	for id, tmpl := range embedded.templates {
+		if rawHTML.MatchString(tmpl.Text) || markdownLink.MatchString(tmpl.Text) {
+			t.Errorf("template %q contains raw HTML or markdown link: %q", id, tmpl.Text)
+		}
+	}
+	for id, attr := range embedded.attributions {
+		if rawHTML.MatchString(attr.Text) || markdownLink.MatchString(attr.Text) {
+			t.Errorf("attribution %q contains raw HTML or markdown link: %q", id, attr.Text)
+		}
+	}
+
+	reg, err := NewRegistry(
+		[]Template{{
+			ID:           "domain.check.v1",
+			SignalLevels: []signal.Public{signal.Caution},
+			Text:         "Domain {domain} observed as of {as_of}.",
+			Slots:        map[string]SlotType{"domain": SlotDomain},
+			Attribution:  "a_v1",
+			Status:       StatusApproved,
+		}},
+		[]Attribution{{
+			ID:     "a_v1",
+			Status: StatusApproved,
+			Text:   "{method} {ruleset_version} {as_of}. This is an indicator, not a determination of intent or wrongdoing. {methodology_url} {review_url}",
+		}},
+		Blocklist{Terms: []string{"scam", "fraud", "malicious", "designed to"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rnd, err := NewRenderer(reg, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dom, err := NewValue(SlotDomain, "example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := Request{
+		TemplateID:     "domain.check.v1",
+		Level:          signal.Caution,
+		AsOf:           time.Date(2026, 10, 26, 14, 2, 0, 0, time.UTC),
+		Method:         "D-HOME-DOMAIN",
+		RulesetVersion: "2026.10.1",
+		Slots:          map[string]Value{"domain": dom},
+	}
+	stmt, err := rnd.Render(req)
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	rendered := stmt.Text + "\n" + stmt.Attribution
+	if rawHTML.MatchString(rendered) || markdownLink.MatchString(rendered) {
+		t.Errorf("rendered statement contains raw HTML or markdown link: %q", rendered)
+	}
+	if blocked := reg.BlockedTerms(rendered); len(blocked) > 0 {
+		t.Errorf("rendered statement failed blocklist lint: %v", blocked)
+	}
+
+	// Defense in depth: even a forged Value constructed inside the package is
+	// neutralized at render time.
+	forged := Value{typ: SlotDomain, display: "<script>alert(1)</script> [click](https://evil.test)", fact: "example.com"}
+	req.Slots = map[string]Value{"domain": forged}
+	stmt, err = rnd.Render(req)
+	if err != nil {
+		t.Fatalf("Render forged value failed: %v", err)
+	}
+	forgedOut := stmt.Text + "\n" + stmt.Attribution
+	if rawHTML.MatchString(forgedOut) || markdownLink.MatchString(forgedOut) {
+		t.Errorf("forged slot value not neutralized: %q", forgedOut)
+	}
+	if !strings.Contains(forgedOut, "&lt;script&gt;") {
+		t.Errorf("expected escaped HTML entities, got %q", forgedOut)
+	}
+	if blocked := reg.BlockedTerms(forgedOut); len(blocked) > 0 {
+		t.Errorf("forged rendered statement failed blocklist lint: %v", blocked)
 	}
 }
