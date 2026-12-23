@@ -513,6 +513,30 @@ func TestMigrationsSequentialAndNonEmpty(t *testing.T) {
 	}
 }
 
+func TestStoreRespectsContextCancellation(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // immediately cancel
+	s, pool := migrated(t)
+	defer pool.Close()
+	// Pass the pre-canceled context to LookupEntities; it must return
+	// context.Canceled immediately without sending any query to PostgreSQL.
+	_, err := s.LookupEntities(ctx, nil)
+	if err == nil {
+		t.Fatal("expected context.Canceled error, got nil")
+	}
+	if err != context.Canceled {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	// Verify no connection leak: the pool should still be healthy.
+	// A second call with a valid context should succeed.
+	validCtx := context.Background()
+	_, err = s.LookupEntities(validCtx, nil)
+	if err != nil {
+		t.Fatalf("valid lookup after canceled context failed: %v", err)
+	}
+}
+
 func TestPublicStatementImmutableExceptSupersede(t *testing.T) {
 	f := setup(t)
 	ctx := context.Background()
